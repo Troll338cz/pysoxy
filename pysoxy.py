@@ -17,6 +17,7 @@ from time import sleep
 import sys
 import os
 import argparse
+import ipaddress
 
 #
 # Configuration
@@ -34,8 +35,22 @@ LOCAL_PORT = 9050
 OUTGOING_INTERFACE = ""
 # SOCKS5 Basic Authentication (type 0x02)
 AUTH_ENABLE = True
-AUTH_USER = ""
-AUTH_PASS = ""
+AUTH_USERS = [
+    ["user1", "password1"],
+    ["user2", "password2"],
+]
+# Basic destination IP blocking
+BLACKLIST_ENABLE = False
+BLACKLIST_HOSTS = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+    "fd00::/8",
+    "::1"
+]
 
 #
 # Constants
@@ -159,6 +174,31 @@ def socks_get_ip_type(dst_addr, dst_port):
     family, _, _, _, sockaddr = socket.getaddrinfo(dst_addr, dst_port, type=socket.SOCK_STREAM)[0]
     return (ATYP_IPV6 if family == socket.AF_INET6 else ATYP_IPV4), sockaddr[0], sockaddr[1]
 
+def _parse_blacklist(entries):
+    """ Split entries into a set of single IPs (O(1) lookup) and a list of networks """
+    ips, nets = set(), []
+    if not BLACKLIST_ENABLE:
+        return ips, nets
+    for entry in entries:
+        net = ipaddress.ip_network(entry.strip(), strict=False)
+        if net.num_addresses == 1:
+            ips.add(net.network_address)
+        else:
+            nets.append(net)
+    return ips, nets
+
+_BL_IPS, _BL_NETS = _parse_blacklist(BLACKLIST_HOSTS)
+
+def checkBlacklist(dst_addr):
+    """ Determine if IP is inside blacklisted list """
+    try:
+        ip = ipaddress.ip_address(dst_addr.split('%')[0])
+    except ValueError:
+        return True
+
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip in _BL_IPS or any(ip in net for net in _BL_NETS)
 
 def request_client(wrapper):
     """ Client request details """
@@ -183,7 +223,7 @@ def request_client(wrapper):
         elif s5_request[3:4] == ATYP_DOMAINNAME:
             sz = s5_request[4]
             port_to_unpack = s5_request[5 + sz : 7 + sz]
-            dst_family, dst_addr, dst_port  = socks_get_ip_type(s5_request[5 : 5 + sz], unpack('>H', port_to_unpack)[0])
+            dst_family, dst_addr, dst_port = socks_get_ip_type(s5_request[5 : 5 + sz], unpack('>H', port_to_unpack)[0])
         # IPv6
         elif s5_request[3:4] == ATYP_IPV6:
             dst_addr = socket.inet_ntop(socket.AF_INET6, s5_request[4:20])
@@ -191,6 +231,8 @@ def request_client(wrapper):
             dst_family = ATYP_IPV6
         else:
             return None, RS_NETNOTSUPP
+        if BLACKLIST_ENABLE and checkBlacklist(dst_addr):
+            return None, RS_NOTALLOWED
         return (dst_addr, dst_port, dst_family), RS_SUCESS
     except socket.gaierror:
         return None, RS_HOSTUNREACH
@@ -225,7 +267,8 @@ def request(wrapper):
                     bnd = socket.inet_pton(socket.AF_INET6, host.split('%')[0])
                     reply = VER + rep + b'\x00' + ATYP_IPV6 + bnd + pack('>H', port)
                 else:
-                    reply = VER + rep + b'\x00' + ATYP_IPV4 + socket.inet_aton(host) + pack('>H', port)
+                    bnd = socket.inet_aton(host)
+                    reply = VER + rep + b'\x00' + ATYP_IPV4 + bnd + pack('>H', port)
             else:
                 rep = RS_REFUSED
                 reply = VER + rep + b'\x00\x01' + b'\x00' * 6
@@ -309,7 +352,7 @@ def subnegotiation_auth(wrapper):
 
     password = auth_packet[offset:offset + plen]
 
-    if username.decode('utf-8', errors="replace") == AUTH_USER and password.decode('utf-8', errors="replace") == AUTH_PASS:
+    if [ username.decode('utf-8', errors="replace"), password.decode('utf-8', errors="replace") ] in AUTH_USERS:
            return AUTH_STATUS_OK
 
     return AUTH_STATUS_FAILURE
@@ -424,16 +467,15 @@ def main():
         LOCAL_PORT = int(args.port)
     if not ( args.username is None and args.password is None ):
         print('Authentication enabled. Login set to {}/{}'.format(args.username,('*'*len(args.password))))
-        global AUTH_ENABLE, AUTH_USER, AUTH_PASS
+        global AUTH_ENABLE, AUTH_USERS
         AUTH_ENABLE = True
-        AUTH_USER = args.username
-        AUTH_PASS = args.password
+        AUTH_USERS = [ [args.username, args.password] ]
 
     if OUTGOING_INTERFACE and os.getuid() != 0:
         print("Only root can run with OUTGOING_INTERFACE parameter set.")
         sys.exit(1)
 
-    if AUTH_ENABLE and not ( len(AUTH_USER) and len(AUTH_PASS) ):
+    if AUTH_ENABLE and not len(AUTH_USERS):
         print("Authentication enabled but no login set, quitting.")
         sys.exit(1)
 
